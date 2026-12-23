@@ -26,6 +26,7 @@ LOG = logging.getLogger(__name__)
 # protocol configuration keys
 CONF_COMMAND_EOL = 'command_eol'
 CONF_RESPONSE_EOL = 'response_eol'
+CONF_RESPONSE_EOL_ALIAS = 'response_eol_alias'
 CONF_COMMAND_SEPARATOR = 'command_separator'
 CONF_THROTTLE_RATE = 'min_time_between_commands'
 
@@ -105,6 +106,11 @@ async def async_get_rs232_protocol(
     return protocol  # type: ignore[return-value]
 
 
+def normalize_eol(data: bytes, eol: str, alias: str | None) -> bytes:
+    """Replace a protocol's alternative response EOL, if it has one, with its EOL."""
+    return data.replace(alias.encode('ascii'), eol.encode('ascii')) if alias else data
+
+
 class RS232ControlProtocol(asyncio.Protocol):
     """Async protocol handler for RS232 amplifier communication.
 
@@ -162,7 +168,9 @@ class RS232ControlProtocol(asyncio.Protocol):
 
     def data_received(self, data: bytes) -> None:
         """Handle incoming data from serial port."""
-        asyncio.ensure_future(self._queue.put(data))
+        eol = self._protocol_config.get(CONF_RESPONSE_EOL, '\r')
+        eol_alias = self._protocol_config.get(CONF_RESPONSE_EOL_ALIAS)
+        asyncio.ensure_future(self._queue.put(normalize_eol(data, eol, eol_alias)))
 
     def connection_lost(self, exc: Exception | None) -> None:
         """Handle connection closure and trigger auto-reconnect."""

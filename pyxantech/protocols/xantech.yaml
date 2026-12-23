@@ -252,6 +252,7 @@
             cmd: '!ZP0'
 
   response_eol: "\r"
+  response_eol_alias: "\0"  # some MRC88 units end replies with NUL instead of CR
   response_separator: "#"
 
   responses:
@@ -268,6 +269,16 @@
   extras:
     restore_zone:    [ 'power', 'source', 'volume', 'mute', 'bass', 'balance', 'treble' ]
     restore_success: 'OK'
+
+  # used when an amp answers ERROR to zone_status (seen on some MRC88 units)
+  zone_status_fallback_queries:
+    - power_status
+    - source_status
+    - volume_status
+    - mute_status
+    - treble_status
+    - bass_status
+    - balance_status
 
   zone_details_supported:
     PO: true  # power (Xantech)
