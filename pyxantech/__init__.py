@@ -40,8 +40,10 @@ from .protocol import (
     CONF_COMMAND_EOL,
     CONF_COMMAND_SEPARATOR,
     CONF_RESPONSE_EOL,
+    CONF_RESPONSE_EOL_ALIAS,
     RS232ControlProtocol,
     async_get_rs232_protocol,
+    normalize_eol,
 )
 
 if TYPE_CHECKING:
@@ -366,17 +368,21 @@ def _zone_status_cmd(amp_type: str, zone: int) -> bytes:
     return _command(amp_type, 'zone_status', args={'zone': zone})
 
 
-def _zone_status_query_commands(amp_type: str, zone: int) -> list[tuple[str, bytes]] | None:
+def _zone_status_query_commands(
+    amp_type: str, zone: int, *, fallback: bool = False
+) -> list[tuple[str, bytes]] | None:
     """Return (query name, command) pairs when a protocol has no single snapshot.
 
     Amps without ``zone_status_queries`` return None and keep the one-command
-    zone status path.
+    zone status path. ``fallback`` selects the queries for amps that reject
+    that one command.
     """
     zones = _get_valid_zones(amp_type)
     if zone not in zones:
         raise ValueError(f'Invalid zone {zone} for amp type {amp_type}')
 
-    queries = get_protocol_config(amp_type, 'zone_status_queries')
+    key = 'zone_status_fallback_queries' if fallback else 'zone_status_queries'
+    queries = get_protocol_config(amp_type, key)
     if not queries:
         return None
 
@@ -611,6 +617,7 @@ def get_amp_controller(
             serial_config_overrides: dict[str, Any],
         ) -> None:
             self._amp_type = amp_type
+            self._status_fallback = False
 
             serial_config = get_device_config(amp_type, CONF_SERIAL_CONFIG)
             if serial_config_overrides:
@@ -640,6 +647,7 @@ def get_amp_controller(
             self._port.flush()
 
             response_eol = get_protocol_config(amp_type, CONF_RESPONSE_EOL) or '\r'
+            eol_alias = get_protocol_config(amp_type, CONF_RESPONSE_EOL_ALIAS)
             eol_bytes = response_eol.encode('ascii')
             len_eol = len(eol_bytes)
 
@@ -651,7 +659,7 @@ def get_amp_controller(
                     raise serialx.SerialTimeoutException(
                         f'Connection timed out! Last received: {[hex(a) for a in result]}'
                     )
-                result += char
+                result += normalize_eol(char, response_eol, eol_alias)
                 if len(result) > skip and result[-len_eol:] == eol_bytes:
                     break
 
@@ -666,7 +674,7 @@ def get_amp_controller(
                 chunk = self._port.read(min(waiting, extra_bytes - extra))
                 if not chunk:
                     break
-                result += chunk
+                result += normalize_eol(chunk, response_eol, eol_alias)
                 extra += len(chunk)
 
             ret = bytes(result)
@@ -711,14 +719,22 @@ def get_amp_controller(
         @synchronized
         def zone_status(self, zone: int) -> dict[str, Any] | None:
             skip = get_device_config(amp_type, 'zone_status_skip', log_missing=False) or 0
-            queries = _zone_status_query_commands(self._amp_type, zone)
+            queries = _zone_status_query_commands(
+                self._amp_type, zone, fallback=self._status_fallback
+            )
+            if not queries:
+                response = self._send_request(_zone_status_cmd(self._amp_type, zone), skip)
+                if response.strip() == 'ERROR':
+                    self._status_fallback = True
+                    queries = _zone_status_query_commands(
+                        self._amp_type, zone, fallback=True
+                    )
             if queries:
                 responses = [
                     (name, self._send_request_lines(cmd, skip)) for name, cmd in queries
                 ]
                 return _zone_status_from_merged(self._amp_type, zone, responses)
 
-            response = self._send_request(_zone_status_cmd(self._amp_type, zone), skip)
             status = ZoneStatus.from_string(self._amp_type, response)
             LOG.debug('Zone status: status=%s, raw=%s', status, response)
             return status.dict if status else None
@@ -834,22 +850,30 @@ async def async_get_amp_controller(
             protocol: RS232ControlProtocol,
         ) -> None:
             self._amp_type = amp_type
+            self._status_fallback = False
             self._serial_config = serial_config
             self._protocol = protocol
 
         @locked_coro
         async def zone_status(self, zone: int) -> dict[str, Any] | None:
             skip = get_device_config(amp_type, 'zone_status_skip', log_missing=False) or 0
-            queries = _zone_status_query_commands(self._amp_type, zone)
+            queries = _zone_status_query_commands(
+                self._amp_type, zone, fallback=self._status_fallback
+            )
+            if not queries:
+                cmd = _zone_status_cmd(self._amp_type, zone)
+                status_string = await self._protocol.send(cmd, skip=skip)
+                if status_string.strip() == 'ERROR':
+                    self._status_fallback = True
+                    queries = _zone_status_query_commands(
+                        self._amp_type, zone, fallback=True
+                    )
             if queries:
                 responses = [
                     (name, await self._protocol.send_lines(cmd, skip=skip))
                     for name, cmd in queries
                 ]
                 return _zone_status_from_merged(self._amp_type, zone, responses)
-
-            cmd = _zone_status_cmd(self._amp_type, zone)
-            status_string = await self._protocol.send(cmd, skip=skip)
 
             status = ZoneStatus.from_string(self._amp_type, status_string)
             LOG.debug('Zone status: status=%s, raw=%s', status, status_string)
